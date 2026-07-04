@@ -83,9 +83,12 @@ def test_compression_threshold_default_none_for_other_models() -> None:
 # ChatGPT's Codex OAuth backend caps gpt-5.5 at a 272K window (verified live:
 # ~330K-token request rejected with context_length_exceeded, ~250K accepted).
 # The default 50% compaction trigger would fire at ~136K — half the usable
-# window — so this route raises the trigger to 85%. Only the Codex OAuth route
-# is affected; the same slug on OpenAI direct / OpenRouter / Copilot exposes a
-# larger window and keeps the user's global threshold.
+# window — so this route can raise the trigger to 85% when the user explicitly
+# opts in (compression.codex_gpt55_autoraise: true). The default is false, so
+# compaction follows the global threshold for codex gpt-5.5 sessions unless
+# the user opts in. Only the Codex OAuth route is affected; the same slug on
+# OpenAI direct / OpenRouter / Copilot exposes a larger window and keeps the
+# user's global threshold.
 # ---------------------------------------------------------------------------
 
 
@@ -124,10 +127,18 @@ def test_is_codex_gpt55_rejects_non_55_models(model) -> None:
     assert _is_codex_gpt55(model, "openai-codex") is False
 
 
-def test_compression_threshold_for_codex_gpt55() -> None:
-    assert _compression_threshold_for_model("gpt-5.5", "openai-codex") == 0.85
-    assert _compression_threshold_for_model("gpt-5.5-pro", "openai-codex") == 0.85
-    assert _compression_threshold_for_model("openai/gpt-5.5", "openai-codex") == 0.85
+def test_compression_threshold_for_codex_gpt55_no_default_override() -> None:
+    # Default is False — no override unless the user opts in.
+    assert _compression_threshold_for_model("gpt-5.5", "openai-codex") is None
+    assert _compression_threshold_for_model("gpt-5.5-pro", "openai-codex") is None
+    assert _compression_threshold_for_model("openai/gpt-5.5", "openai-codex") is None
+
+
+def test_compression_threshold_for_codex_gpt55_opt_in() -> None:
+    # Explicitly opting in (allow_codex_gpt55_autoraise=True) restores the old 85% behaviour.
+    assert _compression_threshold_for_model("gpt-5.5", "openai-codex", allow_codex_gpt55_autoraise=True) == 0.85
+    assert _compression_threshold_for_model("gpt-5.5-pro", "openai-codex", allow_codex_gpt55_autoraise=True) == 0.85
+    assert _compression_threshold_for_model("openai/gpt-5.5", "openai-codex", allow_codex_gpt55_autoraise=True) == 0.85
 
 
 def test_compression_threshold_codex_gpt55_other_routes_unaffected() -> None:

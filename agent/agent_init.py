@@ -1398,14 +1398,14 @@ def init_agent(
     if not isinstance(_compression_cfg, dict):
         _compression_cfg = {}
     compression_threshold = float(_compression_cfg.get("threshold", 0.50))
-    # Per-model/route compaction-threshold override. Codex gpt-5.5 raises to
-    # 85% (the Codex backend caps the window at 272K, so the default 50% would
-    # compact at ~136K — half the usable context). Gated by an opt-out config
-    # flag so the user can fall back to the global threshold; when the override
-    # fires we stash a one-time notification (replayed on the first turn) that
-    # tells the user what changed and how to revert.
+    # Per-model/route compaction-threshold override. Codex gpt-5.5 can raise
+    # to 85% (the Codex backend caps the window at 272K, so the default 50%
+    # would compact at ~136K — half the usable context). Gated by an opt-in
+    # config flag; when the override fires we stash a one-time notification
+    # (replayed on the first turn) that tells the user what changed and how
+    # to revert.
     _codex_gpt55_autoraise = str(
-        _compression_cfg.get("codex_gpt55_autoraise", True)
+        _compression_cfg.get("codex_gpt55_autoraise", False)
     ).lower() in {"true", "1", "yes"}
     agent._compression_threshold_autoraised = None
     try:

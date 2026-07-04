@@ -323,8 +323,9 @@ def _is_arcee_trinity_thinking(model: Optional[str]) -> bool:
 # ``context_length_exceeded`` while ~250K succeeds). With a 272K ceiling the
 # default 50% compaction trigger fires at ~136K — wasteful, since the model
 # can hold far more raw context before summarization actually buys anything.
-# We raise the trigger to 85% (~231K) on this exact route so Codex gpt-5.5
-# sessions use the window they actually have.
+# The trigger can be raised to 85% (~231K) on this exact route, but the user
+# must opt in via ``compression.codex_gpt55_autoraise: true`` in config.yaml;
+# the default is to follow the global ``compression.threshold``.
 _CODEX_GPT55_COMPACTION_THRESHOLD = 0.85
 
 
@@ -371,7 +372,7 @@ def _compression_threshold_for_model(
     model: Optional[str],
     provider: Optional[str] = None,
     *,
-    allow_codex_gpt55_autoraise: bool = True,
+    allow_codex_gpt55_autoraise: bool = False,
 ) -> Optional[float]:
     """Return a context-compression threshold override for specific models.
 
@@ -383,8 +384,9 @@ def _compression_threshold_for_model(
       - Arcee Trinity Large Thinking → 0.75 (preserve reasoning context).
       - gpt-5.5 on the Codex OAuth route → 0.85, because Codex caps the window
         at 272K and the default 50% trigger would compact at ~136K. Gated by
-        ``allow_codex_gpt55_autoraise`` so the user can opt back down to the
-        global default (the caller passes the config flag through here).
+        ``allow_codex_gpt55_autoraise`` (default ``False``) so the user must
+        opt in explicitly (set ``compression.codex_gpt55_autoraise: true`` in
+        config.yaml).
 
     Returns a float in (0, 1] to override the global ``compression.threshold``
     config value, or ``None`` to leave the user's config value unchanged.

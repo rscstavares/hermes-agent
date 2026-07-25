@@ -9,6 +9,7 @@ back into the minimal shape Hermes expects from an OpenAI client.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import queue
 import re
@@ -30,11 +31,76 @@ from agent.file_safety import get_read_block_error, get_write_denied_error
 from agent.redact import redact_sensitive_text
 from tools.environments.local import hermes_subprocess_env
 
+logger = logging.getLogger(__name__)
+
 ACP_MARKER_BASE_URL = "acp://copilot"
 _DEFAULT_TIMEOUT_SECONDS = 900.0
+_OPENCODE_DEFAULT_FALLBACK_MODELS = (
+    "opencode/ling-3.0-flash-free",
+    "opencode/north-mini-code-free",
+    "opencode/laguna-s-2.1-free",
+)
+_OPENCODE_PREFLIGHT_OK = "HERMES_OPENCODE_ACP_PREFLIGHT_OK"
+_OPENCODE_DEFAULT_PREFLIGHT_TIMEOUT_SECONDS = 45.0
+
+
+def _is_wsl() -> bool:
+    """Detect if running inside WSL (Windows Subsystem for Linux)."""
+    try:
+        with Path("/proc/version").open("r", encoding="utf-8") as f:
+            version = f.read().lower()
+            return "microsoft" in version or "wsl" in version
+    except Exception:
+        return False
+
+
+def _is_wsl2() -> bool:
+    """Detect WSL2 specifically (has real Linux kernel)."""
+    try:
+        with Path("/proc/sys/kernel/osrelease").open("r", encoding="utf-8") as f:
+            release = f.read().lower()
+            return "microsoft" in release or "wsl2" in release
+    except Exception:
+        return _is_wsl()
+
+
+def _get_wsl_opencode_config() -> dict:
+    """Load WSL-specific OpenCode ACP config from Hermes config.yaml."""
+    try:
+        from hermes_constants import get_hermes_home
+        import yaml
+        config_path = get_hermes_home() / "config.yaml"
+        if not config_path.exists():
+            return {}
+        raw = yaml.safe_load(config_path.read_text())
+        return (raw or {}).get("wsl_opencode_acp", {})
+    except Exception:
+        return {}
+
+
+def _get_effective_preflight_timeout() -> float:
+    """Get effective preflight timeout, adjusted for WSL if needed."""
+    wsl_config = _get_wsl_opencode_config() if _is_wsl() else {}
+    if wsl_config:
+        return float(wsl_config.get("preflight_timeout_seconds", _OPENCODE_DEFAULT_PREFLIGHT_TIMEOUT_SECONDS))
+    return _OPENCODE_DEFAULT_PREFLIGHT_TIMEOUT_SECONDS
+
+
+def _get_fallback_timeout_multiplier() -> float:
+    """Get fallback timeout multiplier for WSL environments."""
+    wsl_config = _get_wsl_opencode_config() if _is_wsl() else {}
+    if wsl_config:
+        return float(wsl_config.get("fallback_timeout_multiplier", 1.0))
+    return 1.0
 
 _TOOL_CALL_BLOCK_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
 _TOOL_CALL_JSON_RE = re.compile(r"\{\s*\"id\"\s*:\s*\"[^\"]+\"\s*,\s*\"type\"\s*:\s*\"function\"\s*,\s*\"function\"\s*:\s*\{.*?\}\s*\}", re.DOTALL)
+
+
+class _ACPAttemptError(RuntimeError):
+    def __init__(self, message: str, *, prompt_sent: bool = False):
+        super().__init__(message)
+        self.prompt_sent = prompt_sent
 
 # Stderr fingerprint of the deprecated `gh copilot` CLI extension
 # (https://github.blog/changelog/2025-09-25-upcoming-deprecation-of-gh-copilot-cli-extension).
@@ -99,15 +165,22 @@ def _resolve_home_dir() -> str:
     return "/tmp"
 
 
-def _build_subprocess_env() -> dict[str, str]:
-    # Copilot ACP is a model-driving CLI executor: it legitimately needs LLM
-    # provider credentials. Route through the central helper so Tier-1 secrets
-    # (gateway bot tokens, GitHub auth, infra) are still stripped (#29157).
+def _build_subprocess_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
+    # ACP is a model-driving CLI executor: it legitimately needs LLM provider
+    # credentials. Route through the central helper so Tier-1 secrets (gateway
+    # bot tokens, GitHub auth, infra) are still stripped (#29157).
     env = hermes_subprocess_env(inherit_credentials=True)
     home = _resolve_home_dir()
     env["HOME"] = home
+    hermes_home = str(env.get("HERMES_HOME") or "").strip()
+    profile_home = str(Path(hermes_home) / "home") if hermes_home else ""
+    if home and (not profile_home or Path(home).expanduser() != Path(profile_home).expanduser()):
+        env["HERMES_REAL_HOME"] = home
     from hermes_constants import apply_subprocess_home_env
+
     apply_subprocess_home_env(env)
+    if extra_env:
+        env.update(extra_env)
     return env
 
 
@@ -139,13 +212,22 @@ def _format_messages_as_prompt(
     model: str | None = None,
     tools: list[dict[str, Any]] | None = None,
     tool_choice: Any = None,
+    native_acp_tools: bool = False,
 ) -> str:
-    sections: list[str] = [
-        "You are being used as the active ACP agent backend for Hermes.",
-        "Use ACP capabilities to complete tasks.",
-        "IMPORTANT: If you take an action with a tool, you MUST output tool calls using <tool_call>{...}</tool_call> blocks with JSON exactly in OpenAI function-call shape.",
-        "If no tool is needed, answer normally.",
-    ]
+    if native_acp_tools:
+        sections: list[str] = [
+            "You are being used as the active ACP agent backend for Hermes.",
+            "Use your native ACP/OpenCode tools normally to complete tasks.",
+            "Do not emit Hermes <tool_call>{...}</tool_call> JSON blocks; call the tools exposed by your ACP runtime directly.",
+            "When finished, answer with a concise summary of files changed, validation, and issues.",
+        ]
+    else:
+        sections = [
+            "You are being used as the active ACP agent backend for Hermes.",
+            "Use ACP capabilities to complete tasks.",
+            "IMPORTANT: If you take an action with a tool, you MUST output tool calls using <tool_call>{...}</tool_call> blocks with JSON exactly in OpenAI function-call shape.",
+            "If no tool is needed, answer normally.",
+        ]
     if model:
         sections.append(f"Hermes requested model hint: {model}")
 
@@ -380,6 +462,110 @@ def _ensure_path_within_cwd(path_text: str, cwd: str) -> Path:
     return resolved
 
 
+def _is_opencode_command(command: str) -> bool:
+    name = Path(command).name.lower()
+    return name == "opencode" or name.startswith("opencode.")
+
+
+def _is_opencode_invocation(command: str, args: list[str] | None = None) -> bool:
+    if _is_opencode_command(command):
+        return True
+    wrapper_names = {"npx", "bunx", "pnpm", "yarn", "node"}
+    if Path(command).name.lower() not in wrapper_names:
+        return False
+    return any("opencode" in str(arg).lower() for arg in (args or []))
+
+
+def _derive_acp_cwd(
+    acp_cwd: str | None,
+    acp_command: str,
+    acp_args: list[str],
+) -> str | None:
+    """Derive ACP working directory, or *None* to use ``os.getcwd()``.
+
+    Priority (highest first):
+
+    1. Explicit *acp_cwd* argument.
+    2. ``--cwd`` extracted from *acp_args* when *acp_command* is an OpenCode
+       invocation (both ``--cwd /path`` and ``--cwd=/path`` forms).
+    3. ``None`` — caller falls back to ``os.getcwd()``.
+    """
+    if acp_cwd is not None:
+        return str(Path(acp_cwd).resolve())
+    if _is_opencode_invocation(acp_command, acp_args):
+        for i, arg in enumerate(acp_args):
+            if arg == "--cwd" and i + 1 < len(acp_args):
+                cwd_value = acp_args[i + 1]
+                # Support {{CWD}} placeholder for current working directory
+                if cwd_value == "{{CWD}}":
+                    return str(Path(os.getcwd()).resolve())
+                return str(Path(cwd_value).resolve())
+            if arg.startswith("--cwd="):
+                cwd_value = arg[len("--cwd="):]
+                if cwd_value == "{{CWD}}":
+                    return str(Path(os.getcwd()).resolve())
+                return str(Path(cwd_value).resolve())
+    return None
+
+
+def _opencode_fallback_models() -> tuple[str, ...]:
+    raw = os.getenv("HERMES_OPENCODE_ACP_FALLBACK_MODELS", "").strip()
+    if not raw:
+        return _OPENCODE_DEFAULT_FALLBACK_MODELS
+    models = [part.strip() for part in re.split(r"[,\s]+", raw) if part.strip()]
+    return tuple(dict.fromkeys(models)) or _OPENCODE_DEFAULT_FALLBACK_MODELS
+
+
+def _opencode_config_content_for_model(model: str) -> str:
+    agent_names = ("build", "plan", "general", "explore", "summary", "title", "compaction")
+    agents: dict[str, Any] = {name: {"model": model} for name in agent_names}
+    agents["build"]["permission"] = _opencode_build_permissions()
+    return json.dumps(
+        {
+            "$schema": "https://opencode.ai/config.json",
+            "model": model,
+            "small_model": model,
+            "agent": agents,
+        },
+        ensure_ascii=False,
+    )
+
+
+def _opencode_build_permissions() -> dict[str, str]:
+    """Return non-interactive repo-local OpenCode permissions for fallback config."""
+
+    config_path = Path(os.getenv("OPENCODE_CONFIG", "~/.config/opencode/opencode.json")).expanduser()
+    try:
+        raw = json.loads(config_path.read_text())
+        permission = (((raw.get("agent") or {}).get("build") or {}).get("permission") or {})
+        if isinstance(permission, dict) and permission:
+            return {str(k): str(v) for k, v in permission.items()}
+    except Exception:
+        pass
+    return {
+        "read": "allow",
+        "glob": "allow",
+        "grep": "allow",
+        "list": "allow",
+        "edit": "allow",
+        "bash": "allow",
+        "external_directory": "deny",
+    }
+
+
+def _opencode_preflight_timeout() -> float:
+    """Return preflight timeout, adjusted for WSL environments."""
+    return _get_effective_preflight_timeout()
+
+
+def _short_failure_text(stdout: str, stderr: str) -> str:
+    combined = "\n".join(part.strip() for part in (stdout, stderr) if part and part.strip())
+    combined = redact_sensitive_text(combined)
+    if len(combined) > 1200:
+        combined = combined[:1200] + "…"
+    return combined or "no output"
+
+
 class _ACPChatCompletions:
     def __init__(self, client: "CopilotACPClient"):
         self._client = client
@@ -414,7 +600,8 @@ class CopilotACPClient:
         self._default_headers = dict(default_headers or {})
         self._acp_command = acp_command or command or _resolve_command()
         self._acp_args = list(acp_args or args or _resolve_args())
-        self._acp_cwd = str(Path(acp_cwd or os.getcwd()).resolve())
+        self._acp_cwd = _derive_acp_cwd(acp_cwd, self._acp_command, self._acp_args) or str(Path(os.getcwd()).resolve())
+        self._native_acp_tools = _is_opencode_invocation(self._acp_command, self._acp_args)
         self.chat = _ACPChatNamespace(self)
         self.is_closed = False
         self._active_process: subprocess.Popen[str] | None = None
@@ -451,8 +638,9 @@ class CopilotACPClient:
         prompt_text = _format_messages_as_prompt(
             messages or [],
             model=model,
-            tools=tools,
-            tool_choice=tool_choice,
+            tools=None if self._native_acp_tools else tools,
+            tool_choice=None if self._native_acp_tools else tool_choice,
+            native_acp_tools=self._native_acp_tools,
         )
         # Normalise timeout: run_agent.py may pass an httpx.Timeout object
         # (used natively by the OpenAI SDK) rather than a plain float.
@@ -475,7 +663,11 @@ class CopilotACPClient:
             timeout_seconds=_effective_timeout,
         )
 
-        tool_calls, cleaned_text = _extract_tool_calls_from_text(response_text)
+        if self._native_acp_tools:
+            tool_calls = []
+            cleaned_text = response_text
+        else:
+            tool_calls, cleaned_text = _extract_tool_calls_from_text(response_text)
 
         usage = SimpleNamespace(
             prompt_tokens=0,
@@ -502,6 +694,94 @@ class CopilotACPClient:
         return completion
 
     def _run_prompt(self, prompt_text: str, *, timeout_seconds: float) -> tuple[str, str]:
+        if not self._native_acp_tools:
+            return self._run_prompt_once(prompt_text, timeout_seconds=timeout_seconds)
+
+        # On WSL, give each fallback attempt more time by adjusting the per-attempt timeout
+        fallback_multiplier = _get_fallback_timeout_multiplier()
+        is_wsl_env = _is_wsl()
+        if is_wsl_env and fallback_multiplier > 1.0:
+            # Log the WSL adjustment for debugging
+            logger.info(
+                f"WSL detected: applying OpenCode ACP fallback timeout multiplier {fallback_multiplier}x "
+                f"(preflight={_get_effective_preflight_timeout():.0f}s)"
+            )
+
+        failures: list[str] = []
+        attempts: list[tuple[str | None, dict[str, str] | None]] = [(None, None)]
+        attempts.extend(
+            (
+                model,
+                {"OPENCODE_CONFIG_CONTENT": _opencode_config_content_for_model(model)},
+            )
+            for model in _opencode_fallback_models()
+        )
+        seen: set[str | None] = set()
+        for model, extra_env in attempts:
+            if model in seen:
+                continue
+            seen.add(model)
+            try:
+                self._preflight_opencode_attempt(model_label=model or "configured-default", extra_env=extra_env)
+                # On WSL, reduce the timeout for subsequent fallback attempts to prevent cascading delays
+                attempt_timeout = timeout_seconds
+                if is_wsl_env and model is not None and fallback_multiplier > 1.0:
+                    # First attempt (configured-default) gets full timeout; fallbacks get reduced time
+                    attempt_timeout = timeout_seconds / fallback_multiplier
+                return self._run_prompt_once(
+                    prompt_text,
+                    timeout_seconds=attempt_timeout,
+                    extra_env=extra_env,
+                )
+            except Exception as exc:
+                label = model or "configured-default"
+                failures.append(f"{label}: {type(exc).__name__}: {exc}")
+                if getattr(exc, "prompt_sent", False) and os.getenv("HERMES_OPENCODE_ACP_RETRY_AFTER_PROMPT") != "1":
+                    break
+        raise RuntimeError("OpenCode ACP failed for all configured fallback models: " + " | ".join(failures))
+
+    def _preflight_opencode_attempt(self, *, model_label: str, extra_env: dict[str, str] | None) -> None:
+        """Fail fast on hosted-model quota/stall before starting a mutating ACP prompt."""
+
+        if os.getenv("HERMES_OPENCODE_ACP_PREFLIGHT", "1") == "0":
+            return
+        if not _is_opencode_command(self._acp_command):
+            return
+        prompt = f"Read-only preflight. Do not edit files. Respond with exactly: {_OPENCODE_PREFLIGHT_OK}"
+        cmd = [self._acp_command, "run", "--dir", self._acp_cwd, prompt]
+        try:
+            result = subprocess.run(
+                cmd,
+                cwd=self._acp_cwd,
+                env=_build_subprocess_env(extra_env),
+                text=True,
+                capture_output=True,
+                timeout=_opencode_preflight_timeout(),
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise _ACPAttemptError(
+                f"OpenCode preflight timed out for {model_label} after {_opencode_preflight_timeout():.0f}s.",
+                prompt_sent=False,
+            ) from exc
+        except OSError as exc:
+            raise _ACPAttemptError(
+                f"OpenCode preflight could not start for {model_label}: {exc}",
+                prompt_sent=False,
+            ) from exc
+        if result.returncode != 0 or _OPENCODE_PREFLIGHT_OK not in (result.stdout or ""):
+            raise _ACPAttemptError(
+                "OpenCode preflight failed for "
+                f"{model_label}: rc={result.returncode}; {_short_failure_text(result.stdout or '', result.stderr or '')}",
+                prompt_sent=False,
+            )
+
+    def _run_prompt_once(
+        self,
+        prompt_text: str,
+        *,
+        timeout_seconds: float,
+        extra_env: dict[str, str] | None = None,
+    ) -> tuple[str, str]:
         try:
             # Hide the console the CLI child would otherwise flash on Windows
             # (#56747). Hide-only — stdio pipes stay intact for the ACP wire.
@@ -515,7 +795,7 @@ class CopilotACPClient:
                 text=True, encoding='utf-8', errors='replace',
                 bufsize=1,
                 cwd=self._acp_cwd,
-                env=_build_subprocess_env(),
+                env=_build_subprocess_env(extra_env),
                 creationflags=windows_hide_flags(),
             )
         except FileNotFoundError as exc:
@@ -557,6 +837,8 @@ class CopilotACPClient:
 
         next_id = 0
 
+        prompt_sent = False
+
         def _request(method: str, params: dict[str, Any], *, text_parts: list[str] | None = None, reasoning_parts: list[str] | None = None) -> Any:
             nonlocal next_id
             next_id += 1
@@ -592,8 +874,10 @@ class CopilotACPClient:
                     continue
                 if "error" in msg:
                     err = msg.get("error") or {}
-                    raise RuntimeError(
+                    raise _ACPAttemptError(
                         f"Copilot ACP {method} failed: {err.get('message') or err}"
+                        ,
+                        prompt_sent=prompt_sent,
                     )
                 return msg.get("result")
 
@@ -614,8 +898,8 @@ class CopilotACPClient:
                         "directly with a Copilot subscription token) via `hermes setup`.\n\n"
                         f"Original error:\n{stderr_text}"
                     )
-                raise RuntimeError(f"Copilot ACP process exited early: {stderr_text}")
-            raise TimeoutError(f"Timed out waiting for Copilot ACP response to {method}.")
+                raise _ACPAttemptError(f"Copilot ACP process exited early: {stderr_text}", prompt_sent=prompt_sent)
+            raise _ACPAttemptError(f"Timed out waiting for Copilot ACP response to {method}.", prompt_sent=prompt_sent)
 
         try:
             _request(
@@ -648,20 +932,29 @@ class CopilotACPClient:
 
             text_parts: list[str] = []
             reasoning_parts: list[str] = []
-            _request(
-                "session/prompt",
-                {
-                    "sessionId": session_id,
-                    "prompt": [
-                        {
-                            "type": "text",
-                            "text": prompt_text,
-                        }
-                    ],
-                },
-                text_parts=text_parts,
-                reasoning_parts=reasoning_parts,
-            )
+            prompt_sent = True
+            try:
+                _request(
+                    "session/prompt",
+                    {
+                        "sessionId": session_id,
+                        "prompt": [
+                            {
+                                "type": "text",
+                                "text": prompt_text,
+                            }
+                        ],
+                    },
+                    text_parts=text_parts,
+                    reasoning_parts=reasoning_parts,
+                )
+            except _ACPAttemptError:
+                raise
+            except Exception as exc:
+                raise _ACPAttemptError(
+                    f"Copilot ACP session/prompt failed: {exc}",
+                    prompt_sent=True,
+                ) from exc
             return "".join(text_parts), "".join(reasoning_parts)
         finally:
             self.close()

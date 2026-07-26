@@ -2291,6 +2291,93 @@ class TestWebServerEndpoints:
         # COUNT(*) — one row against a 20-row cap means nothing more to load.
         assert data["recents"]["profiles_truncated"]["default"] is False
 
+    def test_profiles_sessions_sidebar_filters_null_id_rows(self, caplog):
+        """Malformed session rows with id:null must not crash the
+        desktop sidebar (TypeError: Cannot use 'in' operator to
+        search for 'id' in null).  Valid rows are preserved;
+        malformed ones are dropped with a warning at the trust
+        boundary."""
+        import time as _time
+
+        from hermes_state import SessionDB
+        import logging
+
+        db = SessionDB()
+        try:
+            db.create_session(session_id="valid-session", source="desktop")
+            db.append_message(session_id="valid-session", role="user", content="hi")
+            # Simulate the malformed backend row that caused the
+            # crash: id is null and fields are shifted (e.g. source
+            # looks like a session-id).
+            db._conn.execute(
+                "INSERT INTO sessions (id, source, started_at, message_count) "
+                "VALUES (NULL, ?, ?, 1)",
+                ("malformed-shifted-row", _time.time()),
+            )
+        finally:
+            db.close()
+
+        with caplog.at_level(logging.WARNING, logger="hermes_cli.web_server"):
+            resp = self.client.get(
+                "/api/profiles/sessions/sidebar"
+                "?recents_profile=all&recents_limit=20&recents_exclude=cron"
+                "&cron_limit=50&messaging_limit=100"
+                "&messaging_exclude=cron,cli,desktop,gateway,local,tui"
+            )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        recents_ids = {s["id"] for s in data["recents"]["sessions"]}
+        assert "valid-session" in recents_ids
+        assert None not in recents_ids
+        assert "malformed-shifted-row" not in recents_ids
+        assert len(data["recents"]["sessions"]) == 1
+        assert data["messaging"]["sessions"] == []
+        assert any(
+            "Ignoring 1 malformed session row(s)" in r.message
+            for r in caplog.records
+        )
+
+        # Filtering after LIMIT/OFFSET would leave a short page and stale
+        # totals. Both paginated endpoints must exclude malformed IDs inside
+        # the SQL query, before counting and pagination.
+        local = self.client.get("/api/sessions?limit=1&min_messages=0").json()
+        assert [s["id"] for s in local["sessions"]] == ["valid-session"]
+        assert local["total"] == 1
+
+        profiles = self.client.get(
+            "/api/profiles/sessions?limit=1&min_messages=0"
+        ).json()
+        assert [s["id"] for s in profiles["sessions"]] == ["valid-session"]
+        assert profiles["total"] == 1
+        assert profiles["profile_totals"]["default"] == 1
+
+    def test_validate_session_rows_rejects_malformed_ids_without_logging_values(
+        self, caplog
+    ):
+        import logging
+
+        import hermes_cli.web_server as ws
+
+        valid = {"id": "valid-session", "source": "desktop"}
+        malformed = [
+            {"id": None, "source": "private-shifted-value"},
+            {"id": 123},
+            {"id": "   "},
+            None,
+        ]
+
+        with caplog.at_level(logging.WARNING, logger="hermes_cli.web_server"):
+            rows = ws._validate_session_rows(
+                [valid, *malformed], "/api/profiles/sessions/sidebar"
+            )
+
+        assert rows == [valid]
+        warning = "\n".join(record.message for record in caplog.records)
+        assert "Dropping 4 malformed session row(s)" in warning
+        assert "private-shifted-value" not in warning
+        assert "valid-session" not in warning
+
     def test_sessions_endpoint_reads_requested_profile(self):
         """The machine dashboard's global profile switcher must retarget
         the Sessions page, not just config/skills/model pages."""

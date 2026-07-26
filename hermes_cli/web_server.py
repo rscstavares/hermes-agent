@@ -4900,6 +4900,40 @@ def _strip_session_list_rows(sessions: List[Dict[str, Any]]) -> List[Dict[str, A
     return sessions
 
 
+def _validate_session_rows(
+    sessions: List[Any], endpoint: str
+) -> List[Dict[str, Any]]:
+    """Drop rows with null or non-string IDs at the API trust boundary.
+
+    Malformed backend rows (e.g. id: null with shifted column values)
+    would crash the frontend's SortableContext mapping.  Valid rows are
+    preserved; malformed ones are logged and excluded from the response.
+    """
+    valid: List[Dict[str, Any]] = []
+    invalid_row_types: set[str] = set()
+    invalid_id_types: set[str] = set()
+    for s in sessions:
+        if not isinstance(s, dict):
+            invalid_row_types.add(type(s).__name__)
+            continue
+        sid = s.get("id")
+        if isinstance(sid, str) and sid.strip():
+            valid.append(s)
+        else:
+            invalid_id_types.add(type(sid).__name__)
+    dropped = len(sessions) - len(valid)
+    if dropped:
+        _log.warning(
+            "Dropping %d malformed session row(s) from %s "
+            "(row_types=%s, id_types=%s)",
+            dropped,
+            endpoint,
+            ",".join(sorted(invalid_row_types)) or "dict",
+            ",".join(sorted(invalid_id_types)) or "n/a",
+        )
+    return valid
+
+
 @app.get("/api/sessions")
 def get_sessions(
     limit: int = 20,
@@ -4998,6 +5032,7 @@ def get_sessions(
                 s["archived"] = bool(s.get("archived"))
             if not full:
                 _strip_session_list_rows(sessions)
+            sessions = _validate_session_rows(sessions, "/api/sessions")
             return {"sessions": sessions, "total": total, "limit": limit, "offset": offset}
         finally:
             db.close()
@@ -5129,6 +5164,7 @@ def get_profiles_sessions(
     window = merged[offset:offset + limit]
     if not full:
         _strip_session_list_rows(window)
+    window = _validate_session_rows(window, "/api/profiles/sessions")
     return {
         "sessions": window,
         "total": total,
@@ -5249,7 +5285,7 @@ def get_profiles_sessions_sidebar(
         rows.sort(key=lambda s: s.get("last_active") or s.get("started_at") or 0, reverse=True)
         win = rows[:cap]
         _strip_session_list_rows(win)
-        return win
+        return _validate_session_rows(win, "/api/profiles/sessions/sidebar")
 
     return {
         "recents": {

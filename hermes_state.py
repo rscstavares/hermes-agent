@@ -221,6 +221,11 @@ _COMPRESSION_CHILD_SQL = (
 # compression continuations stay hidden).
 _LISTABLE_CHILD_SQL = f"(s.parent_session_id IS NULL OR {_BRANCH_CHILD_SQL.format(a='s')})"
 
+# List/count consumers require a usable string key. Recovery/import bugs can
+# leave physical rows whose TEXT primary key is NULL, blank, or non-text;
+# exclude them before LIMIT/OFFSET so page sizes and totals remain consistent.
+_VALID_SESSION_ID_SQL = "typeof(s.id) = 'text' AND trim(s.id) != ''"
+
 
 def _ephemeral_child_sql(alias: str = "s") -> str:
     """Subagent runs (cascade-delete targets), not branches or compression tips."""
@@ -2040,6 +2045,7 @@ class SessionDB:
         self._fts_cjk_loaded = False
         self._fts_cjk_available = False
         self._fts_unavailable_warned = False
+        self._malformed_session_ids_warned = False
         self._conn = None
         # Async token accounting (see queue_token_counts). The condition
         # guards queue + writer state; it is distinct from self._lock so
@@ -6534,7 +6540,8 @@ class SessionDB:
         # Rows carry token/cost totals — drain queued deltas first so
         # listings (sidebar, /resume, dashboards) show exact counters.
         self.flush_token_counts()
-        where_clauses = []
+        self._warn_malformed_session_ids()
+        where_clauses = [_VALID_SESSION_ID_SQL]
         params = []
 
         if not include_children:
@@ -6765,6 +6772,29 @@ class SessionDB:
             sessions = projected
 
         return sessions
+
+    def _warn_malformed_session_ids(self) -> None:
+        """Report invalid persisted session identifiers once per DB instance.
+
+        Values are deliberately omitted: malformed recovery rows can contain
+        shifted private identifiers in neighbouring columns.
+        """
+        if self._malformed_session_ids_warned:
+            return
+        self._malformed_session_ids_warned = True
+        if self._conn is None:
+            return
+        with self._lock:
+            row = self._conn.execute(
+                f"SELECT COUNT(*) FROM sessions s WHERE NOT ({_VALID_SESSION_ID_SQL})"
+            ).fetchone()
+        count = int(row[0] or 0)
+        if count:
+            logger.warning(
+                "Ignoring %d malformed session row(s) with invalid identifiers "
+                "in session list queries",
+                count,
+            )
 
     def list_cron_job_runs(
         self,
@@ -9378,7 +9408,7 @@ class SessionDB:
         cron-excluded ``list_sessions_rich`` page and doesn't keep "load more"
         stuck on for buried scheduler sessions).
         """
-        where_clauses = []
+        where_clauses = [_VALID_SESSION_ID_SQL]
         params = []
 
         if exclude_children:

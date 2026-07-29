@@ -37,8 +37,8 @@ ACP_MARKER_BASE_URL = "acp://copilot"
 _DEFAULT_TIMEOUT_SECONDS = 900.0
 _OPENCODE_DEFAULT_FALLBACK_MODELS = (
     "opencode/ling-3.0-flash-free",
+    "opencode/nemotron-3-ultra-free",
     "opencode/north-mini-code-free",
-    "opencode/laguna-s-2.1-free",
 )
 _OPENCODE_PREFLIGHT_OK = "HERMES_OPENCODE_ACP_PREFLIGHT_OK"
 _OPENCODE_DEFAULT_PREFLIGHT_TIMEOUT_SECONDS = 45.0

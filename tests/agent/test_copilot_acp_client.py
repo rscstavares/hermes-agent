@@ -497,3 +497,20 @@ def test_opencode_preflight_skips_rate_limited_default_and_uses_fallback(monkeyp
 
     assert client._run_prompt("hello", timeout_seconds=10) == ("fallback used", "")
     assert attempted == ["configured-default", "opencode/nemotron-3-ultra-free"]
+
+
+# ── OpenCode default fallback model order test ─────────────────────────────
+
+def test_opencode_default_fallback_models_tuple_order():
+    """Verify the exact built-in default fallback model order for OpenCode ACP."""
+    from agent.copilot_acp_client import _OPENCODE_DEFAULT_FALLBACK_MODELS
+
+    expected_order = (
+        "opencode/ling-3.0-flash-free",
+        "opencode/nemotron-3-ultra-free",
+        "opencode/north-mini-code-free",
+    )
+
+    assert _OPENCODE_DEFAULT_FALLBACK_MODELS == expected_order, (
+        f"Expected {expected_order}, got {_OPENCODE_DEFAULT_FALLBACK_MODELS}"
+    )

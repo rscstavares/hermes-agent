@@ -314,6 +314,47 @@ class TestProviderPersistsAfterModelSave:
         assert model.get("default") == "gpt-5.4"
         assert model.get("api_mode") == "chat_completions"
 
+    def test_opencode_acp_provider_saved_when_selected(self, config_home):
+        """The provider picker must persist OpenCode ACP without Copilot auth."""
+        from hermes_cli.config import load_config
+        from hermes_cli.main import _model_flow_opencode_acp
+
+        with patch(
+            "hermes_cli.auth.get_external_process_provider_status",
+            return_value={
+                "resolved_command": "/home/test/.opencode/bin/opencode",
+                "command": "opencode",
+                "base_url": "acp://opencode",
+            },
+        ), patch(
+            "hermes_cli.auth.resolve_external_process_provider_credentials",
+            return_value={
+                "provider": "opencode-acp",
+                "api_key": "opencode-acp",
+                "base_url": "acp://opencode",
+                "command": "/home/test/.opencode/bin/opencode",
+                "args": ["acp", "--cwd", "{{CWD}}"],
+                "source": "process",
+            },
+        ), patch(
+            "hermes_cli.auth._prompt_model_selection",
+            return_value="opencode/ling-3.0-flash-free",
+        ), patch(
+            "hermes_cli.auth.deactivate_provider",
+        ):
+            _model_flow_opencode_acp(load_config(), "old-model")
+
+        import yaml
+
+        config = yaml.safe_load((config_home / "config.yaml").read_text()) or {}
+        model = config.get("model")
+        assert isinstance(model, dict), f"model should be dict, got {type(model)}"
+        assert model.get("provider") == "opencode-acp"
+        assert model.get("base_url") == "acp://opencode"
+        assert model.get("default") == "opencode/ling-3.0-flash-free"
+        assert model.get("api_mode") == "chat_completions"
+        assert "api_key" not in model
+
     def test_opencode_go_models_are_selectable_and_persist_normalized(self, config_home, monkeypatch):
         from hermes_cli.main import _model_flow_api_key_provider
         from hermes_cli.config import load_config

@@ -156,7 +156,7 @@ def _neutral_session(**compression_ctor):
     """Session on a model with no per-model threshold override in play."""
     compressor = ContextCompressor(
         model="unset-test-model",
-        config_context_length=600_000,  # >=512K: no small-context floor
+        config_context_length=600_000,
         quiet_mode=True,
         **compression_ctor,
     )

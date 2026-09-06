@@ -981,10 +981,6 @@ _PRESSURE_KEEP_RECENT_MESSAGES = 3
 # pass 2, so they ride every later request until anti-thrash disables compression (#92699).
 _MAX_KEEP_TOOL_IMAGES = 3
 
-# Below this window the threshold is floored (raise-only): at 50% the incompressible
-# floor eats the reclaimed headroom and compaction re-fires every 1-2 turns.
-_SMALL_CTX_WINDOW_LIMIT = 512_000
-_SMALL_CTX_THRESHOLD_PERCENT = 0.75
 
 
 _PATH_MENTION_RE = re.compile(r"(?:/|~/?|[A-Za-z]:\\)[^\s`'\")\]}<>]+")
@@ -1742,11 +1738,16 @@ class ContextCompressor(MicroCompactionMixin, ContextEngine):
         """Resolve and cache the model's context length on first access."""
         if self._resolved_context_length is None:
             self._resolved_context_length = get_model_context_length(
-                self.model, base_url=self.base_url, api_key=self.api_key,
-                config_context_length=self._config_context_length, provider=self.provider,
+                self.model,
+                base_url=self.base_url,
+                api_key=self.api_key,
+                config_context_length=self._config_context_length,
+                provider=self.provider,
             )
-            # Raise-only small-context floor; must run after context_length resolves and before threshold_tokens derives.
-            self.threshold_percent = self._effective_threshold_percent(self._resolved_context_length, self._base_threshold_percent)
+            # Honour configured/per-model threshold after lazy context resolution.
+            self.threshold_percent = self._effective_threshold_percent(
+                self._resolved_context_length, self._base_threshold_percent,
+            )
             self._emit_init_summary_once()
         return self._resolved_context_length
 
@@ -1760,7 +1761,8 @@ class ContextCompressor(MicroCompactionMixin, ContextEngine):
         if value == getattr(self, "_resolved_context_length", None):
             return
         self._resolved_context_length = value
-        # Re-apply the raise-only floor so percent and tokens derive from the same window.
+        # Re-derive the threshold for the genuinely new window so the invalidated budgets recompute coherently.
+        # Skipped on bare test instances built via object.__new__ that never ran __init__.
         _base = getattr(self, "_base_threshold_percent", None)
         if _base is not None:
             self.threshold_percent = self._effective_threshold_percent(value, _base)
@@ -1770,7 +1772,7 @@ class ContextCompressor(MicroCompactionMixin, ContextEngine):
     @property
     def threshold_tokens(self) -> int:
         if self._threshold_tokens is None:
-            # Resolve the window first: it may floor threshold_percent as a side effect.
+            # Resolve the window first: it may re-derive threshold_percent as a side effect.
             _ctx = self.context_length
             self._threshold_tokens = self._compute_threshold_tokens(_ctx, self.threshold_percent, self.max_tokens)
             self._apply_threshold_tokens_cap()
@@ -2146,12 +2148,13 @@ class ContextCompressor(MicroCompactionMixin, ContextEngine):
         runtime_changed = (model, provider, base_url, api_mode) != (self.model, self.provider, self.base_url, self.api_mode)
         self.model, self.base_url, self.api_key, self.provider, self.api_mode = model, base_url, api_key, provider, api_mode
         self.context_length = context_length
-        # Re-resolve from the raw config value so a switch away from an overridden model falls back correctly.
+        # Re-resolve per-model threshold for the NEW model from the raw configured threshold.
+        # This lets a switch away from an overridden model fall back correctly.
         _config_pct = getattr(self, "_config_threshold_percent", self.threshold_percent)
-        self._base_threshold_percent = resolve_model_threshold(model, self.model_thresholds, _config_pct)
-        self.threshold_percent = self._effective_threshold_percent(context_length, self._base_threshold_percent)
-        # max_tokens=None means "unspecified": keep the existing output reservation.
-        # A switch that genuinely changes the output budget passes the new value explicitly. (#43547)
+        _new_base = resolve_model_threshold(model, self.model_thresholds, _config_pct)
+        self._base_threshold_percent = _new_base
+        self.threshold_percent = self._effective_threshold_percent(context_length, _new_base)
+        # max_tokens=None means "caller didn't specify"; keep the existing output reservation.
         if max_tokens is not None:
             self.max_tokens = self._coerce_max_tokens(max_tokens)
         self.threshold_tokens = self._compute_threshold_tokens(context_length, self.threshold_percent, self.max_tokens)
@@ -2212,10 +2215,14 @@ class ContextCompressor(MicroCompactionMixin, ContextEngine):
                 self.threshold_tokens = _effective_cap
 
     @staticmethod
-    def _effective_threshold_percent(context_length: int, threshold_percent: float) -> float:
-        """Raise-only small-context threshold floor: models under 512K trigger at >= 75%."""
-        if context_length and context_length < _SMALL_CTX_WINDOW_LIMIT:
-            return max(threshold_percent, _SMALL_CTX_THRESHOLD_PERCENT)
+    def _effective_threshold_percent(
+        context_length: int, threshold_percent: float,
+    ) -> float:
+        """Return configured/per-model threshold unchanged.
+
+        Small-context windows still use _compute_threshold_tokens' degenerate
+        pre-100% guard when the minimum token floor would make the trigger unreachable.
+        """
         return threshold_percent
 
     @staticmethod
@@ -2267,11 +2274,12 @@ class ContextCompressor(MicroCompactionMixin, ContextEngine):
         self.model, self.base_url, self.api_key, self.provider, self.api_mode = model, base_url, api_key, provider, api_mode
         # "lean" = small clamped tail + verbatim-user summary section; "legacy" = 0.20*window tail.
         self.tail_mode = tail_mode if tail_mode in ("legacy", "lean") else "lean"
-        # Per-model overrides (longest substring match wins); floor applied on top.
+        # Per-model overrides (longest substring match wins); the configured value is preserved as fallback.
         self.model_thresholds = model_thresholds or {}
-        # Raw config value, before override/floor; fallback when switching to a model with no override.
         self._config_threshold_percent = threshold_percent
-        self._base_threshold_percent = resolve_model_threshold(model, self.model_thresholds, threshold_percent)
+        self._base_threshold_percent = resolve_model_threshold(
+            model, self.model_thresholds, threshold_percent,
+        )
         self.threshold_percent = self._base_threshold_percent
         # Effective trigger = min(ratio threshold, cap); re-applied in update_model().
         self.threshold_tokens_cap = self._coerce_threshold_tokens_cap(threshold_tokens_cap)
@@ -2314,13 +2322,10 @@ class ContextCompressor(MicroCompactionMixin, ContextEngine):
         self._micro_compact_passes = self._micro_compact_tokens_saved_total = self._micro_compact_turns_since_pass = 0
         # Cadence dial: how often the cache-breaking pass is paid. 1 = every turn.
         self._micro_compact_every_n_turns: int = 1
-        # Deferred: get_model_context_length() may issue a sync HTTP probe that must not block construction.
-        # Floor and cap are applied on first resolution (see _resolve_context_length / threshold_tokens).
-        # The small-context threshold floor and the absolute threshold cap both need the resolved window, so
-        # they are applied on first resolution (see _resolve_context_length / the threshold_tokens property)
-        # instead of here. update_model() re-derives the floor for a new window from
-        # _config_threshold_percent (the raw config value snapshotted above), so switching small -> large
-        # correctly drops back to the configured value. See #32221.
+        # Defer context-length resolution to first access (#32221): get_model_context_length() may issue
+        # a synchronous /models probe. Threshold and absolute cap are applied on first resolution;
+        # update_model() re-derives from the raw configured threshold so small -> large switches
+        # correctly return to the configured value.
         self._config_context_length = config_context_length
         self._configured_threshold_percent = self.threshold_percent
         self._resolved_context_length: int | None = None

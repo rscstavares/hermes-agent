@@ -8,9 +8,10 @@ Covers the gaps flagged in the review of PR #63020:
    its override (previously the override only took effect after the first
    ``/model`` switch).
 2. ``compression.model_thresholds`` is a public key in ``DEFAULT_CONFIG``.
-3. Floor interaction on the ``update_model()`` (model-switch) path:
-   an override below the small-context floor is raised to the floor
-   (raise-only); an override above the floor wins.
+3. Override passthrough and minimum token guard on the ``update_model()``
+   (model-switch) path: an override is honoured verbatim (no raise-only
+   floor), subject only to the minimum token guard; an override above the
+   minimum wins.
 4. Base-class ``update_model()`` snapshots the pre-override percent once,
    so repeated switches fall back to the engine's configured threshold
    rather than a previous model's override.
@@ -95,12 +96,12 @@ def test_model_thresholds_key_in_default_config():
     assert DEFAULT_CONFIG["compression"]["model_thresholds"] == {}
 
 
-class TestFloorInteractionOnModelSwitch:
-    """The small-context floor stacks on per-model overrides at switch time."""
+class TestOverridePassthroughAndMinimumGuard:
+    """Per-model overrides are honoured verbatim at switch time (passthrough, no raise-only floor)."""
 
     @patch("agent.context_compressor.get_model_context_length")
-    def test_switch_override_below_floor_is_raised_to_floor(self, mock_ctx):
-        """Switching to a small-context model with a sub-floor override → floor."""
+    def test_switch_override_below_minimum_is_raised_by_minimum_guard(self, mock_ctx):
+        """Switching to a model honours the override; only the minimum token guard applies."""
         mock_ctx.return_value = 1_000_000
         cc = ContextCompressor(
             model="glm-5.2-1M",
@@ -108,13 +109,12 @@ class TestFloorInteractionOnModelSwitch:
             model_thresholds={"glm-5.2-1M": 0.25, "small-model": 0.40},
             quiet_mode=True,
         )
-        assert cc.threshold_percent == 0.25  # large context: override direct
+        assert cc.threshold_percent == 0.25
 
-        # Switch to a <512K model whose override (0.40) is below the 0.75 floor.
         mock_ctx.return_value = 128_000
         cc.update_model(model="small-model", context_length=128_000)
-        assert cc.threshold_percent == 0.75  # raise-only floor wins
-        assert cc.threshold_tokens == int(128_000 * 0.75)
+        assert cc.threshold_percent == 0.40
+        assert cc.threshold_tokens == 64_000
 
 
 

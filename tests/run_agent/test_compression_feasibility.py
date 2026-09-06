@@ -95,12 +95,8 @@ def test_auto_corrects_threshold_when_aux_context_below_threshold(mock_get_clien
     assert "config.yaml" in messages[0]
     assert "auxiliary:" in messages[0]
     assert "compression:" in messages[0]
-    # 200K main is under the 512K small-context limit and 80K/200K = 40% sits
-    # below the 75% floor — a `threshold:` suggestion would be raised back to
-    # 75% and ignored (#67422), so the message must not offer one and must
-    # explain the recomputed trigger instead (0.75 * 200K = 150K).
-    assert "threshold:" not in messages[0]
-    assert "150,000" in messages[0]
+    # With the 75% floor removed, threshold:0.40 is viable and must be suggested.
+    assert "threshold: 0.40" in messages[0]
     # Warning stored for gateway replay
     assert agent._compression_warning is not None
     # Threshold on the live compressor was actually lowered to aux_context.
@@ -380,7 +376,7 @@ def test_no_replay_when_no_warning(mock_get_client, mock_ctx_len):
 
 
 
-# ── #67422: threshold suggestion must survive the small-context floor ────────
+# ── #67422: threshold suggestion kept when recomputed trigger fits ────────
 
 
 
@@ -388,8 +384,8 @@ def test_no_replay_when_no_warning(mock_get_client, mock_ctx_len):
 @patch("agent.model_metadata.get_model_context_length", return_value=300_000)
 @patch("agent.auxiliary_client.get_text_auxiliary_client")
 def test_threshold_suggestion_kept_for_large_context_main(mock_get_client, mock_ctx_len):
-    """Main window >= 512K has no floor — any suggestion is honored, so the
-    `threshold:` option stays even below 75%."""
+    """Any main context keeps the suggestion when the recomputed trigger
+    fits the aux context, so the `threshold:` option stays even below 75%."""
     agent = _make_agent(main_context=1_000_000, threshold_percent=0.50)
     # threshold = 500,000 — aux has 300,000
     mock_client = MagicMock()

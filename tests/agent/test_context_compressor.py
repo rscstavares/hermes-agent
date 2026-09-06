@@ -1800,14 +1800,14 @@ class TestSummaryTargetRatio:
 
 
 
-    def test_default_threshold_floored_at_75_percent_below_512k(self):
-        """Sub-512K models get the 75% small-context threshold floor."""
+    def test_default_threshold_honoured_with_minimum_context_guard(self):
+        """Threshold 50% is honoured; 64K minimum-context guard applies."""
         with patch("agent.context_compressor.get_model_context_length", return_value=100_000):
             c = ContextCompressor(model="test", quiet_mode=True)
             _ = c.context_length
-        assert c.threshold_percent == 0.75
-        # 75% of 100K = 75K, above the 64K minimum floor
-        assert c.threshold_tokens == 75_000
+        assert c.threshold_percent == 0.50
+        # 50% of 100K = 50K, floored to minimum-context 64K
+        assert c.threshold_tokens == 64_000
 
 
 
@@ -2225,6 +2225,7 @@ class TestThresholdTokensCap:
                 "model-a", threshold_percent=0.50, quiet_mode=True,
                 threshold_tokens_cap=200_000,
             )
+            _ = comp.context_length
         # Ratio-based would be 500K; cap pulls the trigger down to 200K.
         assert comp.should_compress(150_000) is False   # below cap
         assert comp.should_compress(200_000) is True    # at cap (below 500K pct)
@@ -3393,13 +3394,12 @@ class TestContextLengthSetterCoherence:
         with patch("agent.context_compressor.get_model_context_length", return_value=1_000_000):
             c = ContextCompressor(model="test", quiet_mode=True)
             _ = c.context_length
-        assert c.threshold_percent == 0.50  # 1M >= 512K: configured value
+        assert c.threshold_percent == 0.50
         # Switch to a small window via direct assignment (codex path).
         c.context_length = 200_000
-        # Floor re-applied for the new window...
-        assert c.threshold_percent == 0.75
-        # ...and budgets recompute from the same window+percent.
-        assert c.threshold_tokens == 150_000
+        # Threshold stays 50% for the new window; budgets recompute coherently.
+        assert c.threshold_percent == 0.50
+        assert c.threshold_tokens == 100_000
 
 
 

@@ -1,4 +1,4 @@
-"""Compression hygiene: small-context threshold floor, reasoning-trace
+"""Compression hygiene: configured threshold passthrough, reasoning-trace
 exclusion, and bounded summary size.
 
 Covers the July 2026 compression tuning pass:
@@ -8,8 +8,8 @@ Covers the July 2026 compression tuning pass:
    summarizer model must never be stored in the summary.
 2. Head/tail protection budgets stay proportionate (tail = 20% of threshold).
 3. Summary token budget is bounded to the 1K-10K envelope.
-4. Models with context windows below 512K get their compression threshold
-   floored at 75% (raise-only — a higher configured value always wins).
+4. Configured threshold is honoured verbatim; degenerate minimum window
+    remains pre-100% guarded.
 """
 
 from unittest.mock import patch
@@ -24,32 +24,38 @@ def _make(ctx: int, pct: float = 0.50) -> ContextCompressor:
             model="test/model", threshold_percent=pct, quiet_mode=True,
         )
         # Resolve while the mock is active — lazy init (#32221) defers the
-        # window probe (and the floor application) past __init__.
+        # window probe past __init__.
         _ = comp.context_length
         return comp
 
 
-class TestSmallContextThresholdFloor:
-    def test_sub_512k_floors_to_75_percent(self):
-        for ctx in (128_000, 200_000, 262_144, 511_999):
+class TestConfiguredThresholdPassthrough:
+    def test_sub_512k_respects_configured_threshold(self):
+        for ctx in (128_000, 200_000, 262_144, 272_000, 511_999):
             comp = _make(ctx, pct=0.50)
-            assert comp.threshold_percent == 0.75, ctx
-            assert comp.threshold_tokens == int(ctx * 0.75), ctx
+            assert comp.threshold_percent == 0.50, ctx
+            assert comp.threshold_tokens == int(ctx * 0.50), ctx
+        # Explicit requirement: 272K × 0.50 = 136000 tokens.
+        comp = _make(272_000, pct=0.50)
+        assert comp.threshold_tokens == 136000
 
-
-
-
-    def test_update_model_rederives_floor_both_directions(self):
+    def test_update_model_rederives_threshold_both_directions(self):
         comp = _make(128_000, pct=0.50)
-        assert comp.threshold_percent == 0.75
-        # small -> large: back to the configured 50%
+        assert comp.threshold_percent == 0.50
+        # small -> large: keeps the configured 50%
         comp.update_model("big", 1_000_000)
         assert comp.threshold_percent == 0.50
         assert comp.threshold_tokens == 500_000
-        # large -> small: floor re-applies
+        # large -> small: still respects configured threshold
         comp.update_model("small", 200_000)
-        assert comp.threshold_percent == 0.75
-        assert comp.threshold_tokens == 150_000
+        assert comp.threshold_percent == 0.50
+        assert comp.threshold_tokens == 100_000
+
+    def test_degenerate_window_still_clamped(self):
+        # 64K degenerate guard remains: must fire before 100%.
+        comp = _make(64_000, pct=0.50)
+        assert comp.threshold_tokens < 64_000
+        assert comp.threshold_tokens == int(64_000 * 0.85)
 
 
 class TestReasoningExcludedFromSummarizer:

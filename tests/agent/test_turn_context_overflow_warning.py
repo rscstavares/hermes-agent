@@ -31,8 +31,8 @@ def _make_compressor(**kwargs) -> ContextCompressor:
         quiet_mode=True,
     )
     defaults.update(kwargs)
-    # 96K context -> small-context floor raises threshold_percent to 0.75,
-    # so threshold_tokens = 72_000. 73_000 is "over threshold".
+    # 96K * 0.65 = 62400, raised by the minimum-context guard to 64000.
+    # 73_000 is "over threshold".
     with patch("agent.context_compressor.get_model_context_length", return_value=96000):
         comp = ContextCompressor(**defaults)
         # Resolve while the mock is active (lazy init, #32221).
